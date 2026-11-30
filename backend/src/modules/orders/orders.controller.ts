@@ -89,8 +89,8 @@ export class OrdersController {
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(200)
   @Post('orders/lookup')
-  lookup(@Body() dto: OrderLookupDto) {
-    return this.orders.lookup(dto.orderNumber, dto.email);
+  lookup(@Body() dto: OrderLookupDto, @CurrentUser() user: AuthUser | undefined) {
+    return this.orders.lookup(dto, user);
   }
 
   @ApiBearerAuth()

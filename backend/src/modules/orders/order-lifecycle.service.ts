@@ -1,11 +1,13 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Order, OrderItem, OrderStatus, PaymentProvider, Prisma } from '@prisma/client';
+import { keyFromEnv } from '../../common/utils/crypto.util';
 import { storefrontPath } from '../../common/utils/i18n.util';
 import { toNumber } from '../../common/utils/money.util';
 import { Env } from '../../config/env.validation';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MailService } from '../notifications/mail.service';
+import { orderAccessKey, signOrderAccess, verifyOrderAccess } from './order-access';
 import { PurchaseTrackingService } from './purchase-tracking.service';
 import { mailLocale, OrderMailData, templates } from '../notifications/mail.templates';
 import { PushService } from '../notifications/push.service';
@@ -31,6 +33,8 @@ export type OrderWithItems = Order & { items: OrderItem[] };
 @Injectable()
 export class OrderLifecycleService {
   private readonly logger = new Logger(OrderLifecycleService.name);
+  /** Signs the order link in guest e-mails (see order-access.ts). */
+  private readonly accessKey: Buffer;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -39,7 +43,9 @@ export class OrderLifecycleService {
     private readonly settings: SettingsService,
     private readonly config: ConfigService<Env, true>,
     private readonly tracking: PurchaseTrackingService,
-  ) {}
+  ) {
+    this.accessKey = orderAccessKey(keyFromEnv(config.get('APP_ENCRYPTION_KEY', { infer: true }), config.get('JWT_ACCESS_SECRET', { infer: true })));
+  }
 
   assertTransition(from: OrderStatus, to: OrderStatus) {
     if (from === to) return;
@@ -94,9 +100,18 @@ export class OrderLifecycleService {
 
   // ─────────────────────────── notifications ───────────────────────────
 
+  /** In the customer's e-mails: account orders open in the account; a guest order's link carries its access token. */
   orderUrl(order: Pick<Order, 'orderNumber' | 'locale' | 'userId'>) {
     const web = this.config.get('WEB_URL', { infer: true });
-    return `${web}${storefrontPath(order.locale, order.userId ? `/account/orders/${order.orderNumber}` : `/order-status?order=${order.orderNumber}`)}`;
+    const path = order.userId
+      ? `/account/orders/${order.orderNumber}`
+      : `/order-status?order=${encodeURIComponent(order.orderNumber)}&t=${signOrderAccess(this.accessKey, order.orderNumber)}`;
+    return `${web}${storefrontPath(order.locale, path)}`;
+  }
+
+  /** Whether `token` is the unexpired link token of this order (AZ-02). */
+  validAccess(orderNumber: string, token: string | undefined) {
+    return verifyOrderAccess(this.accessKey, orderNumber, token);
   }
 
   async mailData(order: OrderWithItems): Promise<OrderMailData> {

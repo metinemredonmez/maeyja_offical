@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AuthTokenType, User } from '@prisma/client';
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'crypto';
@@ -24,8 +24,12 @@ const LOCK_BASE_MS = 15 * 60_000;
 const LOCK_MAX_MS = 24 * 3600_000;
 const ENROLL_TTL_MS = 10 * 60_000;
 const hashCode = (code: string) => createHash('sha256').update(code.replace(/\s|-/g, '').toUpperCase()).digest('hex');
-/** Per user, so two people can hold the same 6 digits at once (tokenHash is unique). */
-const hashEnrollCode = (userId: string, code: string) => createHash('sha256').update(`mfa-enroll:${userId}:${code.replace(/\s/g, '')}`).digest('hex');
+/**
+ * Per user, so two people can hold the same 6 digits at once (tokenHash is unique), and per pending secret
+ * (`binding`: the stored, encrypted secret), so a code only confirms the authenticator it was sent for.
+ */
+const hashEnrollCode = (userId: string, binding: string, code: string) =>
+  createHash('sha256').update(`mfa-enroll:${userId}:${binding}:${code.replace(/\s/g, '')}`).digest('hex');
 const newBackupCodes = () => Array.from({ length: BACKUP_CODES }, () => randomBytes(5).toString('hex').toUpperCase().match(/.{1,5}/g)!.join('-'));
 
 /**
@@ -38,6 +42,7 @@ export class MfaService {
   private readonly logger = new Logger(MfaService.name);
   private readonly key: Buffer;
   private readonly adminEmail: string;
+  private readonly isProd: boolean;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -48,7 +53,17 @@ export class MfaService {
   ) {
     this.key = keyFromEnv(config.get('APP_ENCRYPTION_KEY', { infer: true }), config.get('JWT_ACCESS_SECRET', { infer: true }));
     this.adminEmail = config.get('ADMIN_NOTIFY_EMAIL', { infer: true });
+    this.isProd = config.get('NODE_ENV', { infer: true }) === 'production';
     authenticator.options = { window: 1, step: STEP_SECONDS }; // accept ±30s clock drift
+  }
+
+  /**
+   * AUT-04: the e-mailed code is what stops a stolen password from binding the thief's phone, so it is never
+   * optional where mail works, and never in production. Only a development machine without SMTP enrols with the
+   * authenticator code alone.
+   */
+  private get emailCodeRequired() {
+    return this.isProd || this.mail.enabled;
   }
 
   /**
@@ -60,26 +75,42 @@ export class MfaService {
     if (!STAFF_ROLES.includes(user.role)) throw new ForbiddenException('İki adımlı doğrulama yalnızca yönetici hesapları için');
     if (user.mfaEnabledAt) throw new BadRequestException('İki adımlı doğrulama zaten açık');
     this.assertNotLocked(user);
+    if (this.emailCodeRequired && !this.mail.enabled) {
+      throw new ServiceUnavailableException('Site e-postaları (SMTP) ayarlanmadan iki adımlı doğrulama kurulamaz');
+    }
     const secret = authenticator.generateSecret(20);
-    await this.prisma.user.update({ where: { id: userId }, data: { mfaSecret: encrypt(secret, this.key), mfaLastStep: null } });
+    const mfaSecret = encrypt(secret, this.key);
+    // A new secret makes every code sent for an earlier one worthless, whether or not the next e-mail goes out.
+    await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: userId }, data: { mfaSecret, mfaLastStep: null } }),
+      this.prisma.authToken.updateMany({ where: { userId, type: AuthTokenType.MFA_ENROLL, usedAt: null }, data: { usedAt: new Date() } }),
+    ]);
+    const emailCodeSent = await this.sendEnrollCode(user, mfaSecret);
+    if (this.emailCodeRequired && !emailCodeSent) throw new ServiceUnavailableException('Onay kodu e-postası gönderilemedi; biraz sonra tekrar deneyin');
     const otpauth = authenticator.keyuri(user.email, ISSUER, secret);
-    return { secret, otpauth, qrDataUrl: await QRCode.toDataURL(otpauth, { margin: 1, width: 220 }), emailCodeSent: await this.sendEnrollCode(user) };
+    return { secret, otpauth, qrDataUrl: await QRCode.toDataURL(otpauth, { margin: 1, width: 220 }), emailCodeSent };
   }
 
-  /** Step 2: confirm with a live code (and the e-mailed one); returns the one-time backup codes. */
+  /** Step 2: confirm with a live code and the e-mailed one; returns the one-time backup codes. */
   async enable(userId: string, code: string, emailCode?: string) {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
     if (!user.mfaSecret) throw new BadRequestException('Önce kurulumu başlatın');
     if (user.mfaEnabledAt) throw new BadRequestException('İki adımlı doğrulama zaten açık');
     this.assertNotLocked(user);
 
-    const enroll = await this.prisma.authToken.findFirst({
-      where: { userId, type: AuthTokenType.MFA_ENROLL, usedAt: null, expiresAt: { gt: new Date() } },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (enroll && !(emailCode && this.sameHash(enroll.tokenHash, hashEnrollCode(userId, emailCode)))) {
-      await this.recordFailure(user, 'kurulum (e-posta kodu)');
-      throw new BadRequestException('E-postadaki onay kodu geçersiz');
+    // AUT-04: a missing or expired code is a refusal, not a way around it (waiting ten minutes used to be enough).
+    const enroll = this.emailCodeRequired
+      ? await this.prisma.authToken.findFirst({
+          where: { userId, type: AuthTokenType.MFA_ENROLL, usedAt: null, expiresAt: { gt: new Date() } },
+          orderBy: { createdAt: 'desc' },
+        })
+      : null;
+    if (this.emailCodeRequired) {
+      if (!enroll) throw new BadRequestException('E-postadaki onay kodunun süresi doldu; kurulumu yeniden başlatın');
+      if (!(emailCode && this.sameHash(enroll.tokenHash, hashEnrollCode(userId, user.mfaSecret, emailCode)))) {
+        await this.recordFailure(user, 'kurulum (e-posta kodu)');
+        throw new BadRequestException('E-postadaki onay kodu geçersiz');
+      }
     }
     if (!(await this.consumeTotp(user, code))) {
       await this.recordFailure(user, 'kurulum');
@@ -87,10 +118,20 @@ export class MfaService {
     }
 
     const codes = newBackupCodes();
-    await this.prisma.$transaction([
-      this.prisma.user.update({ where: { id: userId }, data: { mfaEnabledAt: new Date(), mfaBackupCodes: codes.map(hashCode), mfaFailures: 0, mfaLockedUntil: null } }),
-      this.prisma.authToken.updateMany({ where: { userId, type: AuthTokenType.MFA_ENROLL, usedAt: null }, data: { usedAt: new Date() } }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      if (enroll) {
+        // Single use, claimed in the same transaction that switches the factor on.
+        const used = await tx.authToken.updateMany({ where: { id: enroll.id, usedAt: null }, data: { usedAt: new Date() } });
+        if (used.count !== 1) throw new BadRequestException('E-postadaki onay kodu geçersiz');
+      }
+      // The secret the codes were checked against must still be the pending one.
+      const enabled = await tx.user.updateMany({
+        where: { id: userId, mfaEnabledAt: null, mfaSecret: user.mfaSecret },
+        data: { mfaEnabledAt: new Date(), mfaBackupCodes: codes.map(hashCode), mfaFailures: 0, mfaLockedUntil: null },
+      });
+      if (enabled.count !== 1) throw new BadRequestException('Kurulum değişti; yeniden başlatın');
+      await tx.authToken.updateMany({ where: { userId, type: AuthTokenType.MFA_ENROLL, usedAt: null }, data: { usedAt: new Date() } });
+    });
     // Every session was opened without a second factor — they all end now (access tokens too).
     await this.sessions.endAll(userId);
     this.logger.log(`mfa enabled for ${user.email}`);
@@ -204,8 +245,8 @@ export class MfaService {
     ]);
   }
 
-  /** Only when mail actually goes out; otherwise enrollment falls back to the authenticator code alone. */
-  private async sendEnrollCode(user: User) {
+  /** False when no code went out; `setup` then refuses, except on a development machine without SMTP. */
+  private async sendEnrollCode(user: User, binding: string) {
     if (!this.mail.enabled) {
       this.logger.warn(`SMTP not configured: mfa enrollment for ${user.email} is not e-mail confirmed`);
       return false;
@@ -214,7 +255,7 @@ export class MfaService {
     if (!(await this.mail.send(user.email, templates.mfaEnrollCode(code)))) return false;
     await this.prisma.$transaction([
       this.prisma.authToken.updateMany({ where: { userId: user.id, type: AuthTokenType.MFA_ENROLL, usedAt: null }, data: { usedAt: new Date() } }),
-      this.prisma.authToken.create({ data: { userId: user.id, type: AuthTokenType.MFA_ENROLL, tokenHash: hashEnrollCode(user.id, code), expiresAt: new Date(Date.now() + ENROLL_TTL_MS) } }),
+      this.prisma.authToken.create({ data: { userId: user.id, type: AuthTokenType.MFA_ENROLL, tokenHash: hashEnrollCode(user.id, binding, code), expiresAt: new Date(Date.now() + ENROLL_TTL_MS) } }),
     ]);
     return true;
   }

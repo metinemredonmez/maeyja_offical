@@ -30,6 +30,14 @@ describe('stripeVerdict', () => {
     expect(v).toMatchObject({ kind: 'paid', providerPaymentId: 'pi_1', cardLast4: '4242', cardAssociation: 'VISA' });
   });
 
+  it('never counts a test-mode payment as paid in production (EXT-04)', () => {
+    const test = session({ livemode: false });
+    expect(stripeVerdict(test, expected, { requireLive: true })).toMatchObject({ kind: 'review', providerPaymentId: 'pi_1' });
+    expect(stripeVerdict(session(), expected, { requireLive: true }).kind).toBe('paid');
+    // Development keeps working with Stripe's test cards.
+    expect(stripeVerdict(test, expected).kind).toBe('paid');
+  });
+
   it('sends a paid session with another amount to review, never to paid', () => {
     expect(stripeVerdict(session({ amount_total: 1_000 }), expected)).toMatchObject({ kind: 'review', providerPaymentId: 'pi_1' });
   });

@@ -94,7 +94,16 @@ export class CheckoutDto {
 
 export class OrderLookupDto {
   @IsString() @MaxLength(32) orderNumber: string;
-  @Transform(lower) @IsEmail() email: string;
+  @ApiPropertyOptional({ description: 'The checkout e-mail; not needed with `token` or for the signed-in owner' })
+  @IsOptional()
+  @Transform(lower)
+  @IsEmail()
+  email?: string;
+  @ApiPropertyOptional({ description: 'Access token from the link in the order e-mails (guest orders)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  token?: string;
 }
 
 export class RetryPaymentDto {

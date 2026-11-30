@@ -26,7 +26,8 @@ export interface ExpectedPayment {
 /** Status values of the expanded payment intent that mean the attempt is over without money. */
 const INTENT_FAILED: Stripe.PaymentIntent.Status[] = ['requires_payment_method', 'canceled'];
 
-export function stripeVerdict(s: Stripe.Checkout.Session, expected: ExpectedPayment): Verdict {
+/** `requireLive` (production): a test-mode session moved no money, so it can never mean "paid". */
+export function stripeVerdict(s: Stripe.Checkout.Session, expected: ExpectedPayment, opts: { requireLive?: boolean } = {}): Verdict {
   const intent = typeof s.payment_intent === 'object' ? s.payment_intent : null;
   const intentId = intent?.id ?? (typeof s.payment_intent === 'string' ? s.payment_intent : undefined);
   const charge = intent && typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
@@ -53,6 +54,7 @@ export function stripeVerdict(s: Stripe.Checkout.Session, expected: ExpectedPaym
             ? 'tutar'
             : null;
   if (mismatch) return { kind: 'review', reason: `Stripe ${mismatch} uyuşmuyor`, providerPaymentId: intentId, raw };
+  if (opts.requireLive && !s.livemode) return { kind: 'review', reason: 'Stripe test modu ödemesi: gerçek para alınmadı', providerPaymentId: intentId, raw };
   if (charge?.outcome?.type === 'manual_review') return { kind: 'review', reason: 'Stripe Radar incelemesi', providerPaymentId: intentId, raw };
 
   const card = charge?.payment_method_details?.card;

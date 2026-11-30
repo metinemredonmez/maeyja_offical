@@ -20,6 +20,23 @@ import { StripeClient } from './stripe.client';
 
 type OrderWithItems = Order & { items: OrderItem[] };
 type PaymentWithOrder = Payment & { order: OrderWithItems };
+type DuplicatePayment = Pick<Payment, 'id' | 'orderId' | 'provider'> & { order: Pick<Order, 'orderNumber' | 'ip'> };
+
+/**
+ * AZ-02: who may act on an order from the storefront. An order placed from an account belongs to that account's
+ * session only; the order number and the checkout e-mail open guest orders alone.
+ */
+export function ownsOrder(order: Pick<Order, 'userId' | 'email'>, user: Pick<AuthUser, 'id'> | undefined, email: string | undefined) {
+  return order.userId ? user?.id === order.userId : Boolean(email) && order.email === email;
+}
+
+/**
+ * AZ-02: with the e-mail, the number opens a guest order, so it must not be guessable: six random characters
+ * (32⁶ ≈ 10⁹ per day) where there used to be four digits.
+ */
+export function orderSuffix() {
+  return Array.from({ length: 6 }, () => ORDER_SUFFIX_ALPHABET[randomInt(ORDER_SUFFIX_ALPHABET.length)]).join('');
+}
 
 type StoredAddress = CheckoutAddressDto & {
   invoiceType?: 'INDIVIDUAL' | 'CORPORATE';
@@ -46,8 +63,17 @@ export type SettleOutcome = 'paid' | 'already_paid' | 'duplicate' | 'needs_refun
 
 /** Marks a card payment staff must look at; the expiry job leaves its order alone. */
 export const PAYMENT_REVIEW = 'İnceleme:';
+/** Marks a second charge on a paid order until its refund has gone through (retried by the webhook and the job). */
+export const REFUND_PENDING = 'İade bekliyor:';
 
 const CARD_PROVIDERS: PaymentProvider[] = [PaymentProvider.STRIPE, PaymentProvider.IYZICO];
+/** A payment row younger than this without a provider page is still being set up by another request. */
+const ATTEMPT_STARTING_MS = 2 * 60_000;
+/** How often a refund that didn't go through is tried again, and for how long before it is left to staff. */
+const REFUND_RETRY_MS = 30 * 60_000;
+const REFUND_RETRY_DAYS = 7;
+/** Order number suffix: no 0/O or 1/I, since it is read aloud and typed by hand. */
+const ORDER_SUFFIX_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 /** Stripe accepts 30 min – 24 h; one minute over the minimum so clock drift can't make it too short. */
 const STRIPE_SESSION_MINUTES = 31;
 /** An iyzico form lives 30 minutes; within this a retry reopens the same form instead of a second one. */
@@ -207,8 +233,7 @@ export class CheckoutService {
    */
   async retryPayment(orderNumber: string, user: AuthUser | undefined, email: string | undefined, ip: string) {
     const order = await this.prisma.order.findUnique({ where: { orderNumber }, include: { items: true } });
-    const allowed = order && (user ? order.userId === user.id : email && order.email === email);
-    if (!order || !allowed) throw new NotFoundException('Sipariş bulunamadı');
+    if (!order || !ownsOrder(order, user, email)) throw new NotFoundException('Sipariş bulunamadı');
     if (order.status !== 'PENDING_PAYMENT') throw new BadRequestException('Bu sipariş için ödeme beklenmiyor');
     if (!CARD_PROVIDERS.includes(order.paymentProvider)) throw new BadRequestException('Bu sipariş havale/EFT ile ödenecek');
     if (!this.cardProviderReady(order.paymentProvider)) throw new BadRequestException('Kartla ödeme şu anda kullanılamıyor');
@@ -260,9 +285,34 @@ export class CheckoutService {
     };
   }
 
+  /**
+   * BUS-02: one payment attempt per order at a time. The row is claimed under a per-order lock before the provider
+   * is called, so two tabs (or a retried request) can't each open a payment page for the same order. A row whose
+   * page is still being created blocks the next request; one left behind by a crashed request is closed.
+   */
+  private async claimAttempt(order: OrderWithItems, provider: PaymentProvider) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`pay:${order.id}`}))`;
+      const current = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: { status: true } });
+      if (current.status !== 'PENDING_PAYMENT') throw new BadRequestException('Bu sipariş için ödeme beklenmiyor');
+      const open = await tx.payment.findMany({ where: { orderId: order.id, status: PaymentStatus.PENDING, provider: { in: CARD_PROVIDERS } } });
+      const abandoned = open.filter((p) => !p.providerToken && Date.now() - p.createdAt.getTime() >= ATTEMPT_STARTING_MS);
+      // A Stripe page that exists is reopened by `retryPayment`; seeing one here means it was created a moment ago.
+      const inFlight = open.some((p) => (p.providerToken ? p.provider === PaymentProvider.STRIPE : !abandoned.includes(p)));
+      if (inFlight) throw new ConflictException('Bu sipariş için ödeme sayfası zaten açılıyor; birkaç saniye sonra tekrar deneyin');
+      if (abandoned.length) {
+        await tx.payment.updateMany({
+          where: { id: { in: abandoned.map((p) => p.id) }, status: PaymentStatus.PENDING, providerToken: null },
+          data: { status: PaymentStatus.FAILED, failureReason: 'Ödeme sayfası açılamadı (istek yarıda kaldı)' },
+        });
+      }
+      return tx.payment.create({ data: { orderId: order.id, provider, amount: order.total } });
+    });
+  }
+
   /** Stripe-hosted payment page; lines, shipping and our discount are shown as they are on the order. */
   private async startStripe(order: OrderWithItems): Promise<PaymentStart> {
-    const payment = await this.prisma.payment.create({ data: { orderId: order.id, provider: PaymentProvider.STRIPE, amount: order.total } });
+    const payment = await this.claimAttempt(order, PaymentProvider.STRIPE);
     const web = this.config.get('WEB_URL', { infer: true });
     const api = `${this.config.get('API_URL', { infer: true })}/${this.config.get('API_PREFIX', { infer: true })}`;
     const metadata = { orderId: order.id, orderNumber: order.orderNumber, paymentId: payment.id };
@@ -311,7 +361,7 @@ export class CheckoutService {
   }
 
   private async startIyzico(order: OrderWithItems, ip: string): Promise<PaymentStart> {
-    const payment = await this.prisma.payment.create({ data: { orderId: order.id, provider: PaymentProvider.IYZICO, amount: order.total } });
+    const payment = await this.claimAttempt(order, PaymentProvider.IYZICO);
     const shipping = order.shippingAddress as unknown as StoredAddress;
     const billing = order.billingAddress as unknown as StoredAddress;
     const result = await this.iyzico.initializeCheckoutForm({
@@ -502,6 +552,7 @@ export class CheckoutService {
       return 'review';
     }
 
+    let refundRetry = false;
     const outcome = await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.payment.updateMany({
         where: { id: payment.id, status: { in: [PaymentStatus.PENDING, PaymentStatus.FAILED] } },
@@ -515,7 +566,12 @@ export class CheckoutService {
           raw,
         },
       });
-      if (claimed.count === 0) return 'already_paid' as const; // replay: settled before
+      if (claimed.count === 0) {
+        // Replay: settled before. A duplicate whose refund didn't go through then is tried again now (BUS-02).
+        const owed = await tx.payment.count({ where: { id: payment.id, status: PaymentStatus.SUCCEEDED, failureReason: { startsWith: REFUND_PENDING } } });
+        refundRetry = owed > 0;
+        return owed ? ('duplicate' as const) : ('already_paid' as const);
+      }
 
       const current = await tx.order.findUniqueOrThrow({ where: { id: order.id }, include: { items: true } });
       if (current.status === 'PENDING_PAYMENT') {
@@ -540,7 +596,10 @@ export class CheckoutService {
       }
       // Already paid. By another charge of ours → this one is a duplicate; otherwise staff marked it paid.
       const charged = await tx.payment.count({ where: { orderId: order.id, id: { not: payment.id }, status: PaymentStatus.SUCCEEDED, providerPaymentId: { not: null } } });
-      return charged > 0 ? ('duplicate' as const) : ('already_paid' as const);
+      if (charged === 0) return 'already_paid' as const;
+      // The refund is owed from this moment and stays on record until it has gone through.
+      await tx.payment.update({ where: { id: payment.id }, data: { failureReason: `${REFUND_PENDING} ikinci ödeme` } });
+      return 'duplicate' as const;
     });
 
     if (outcome === 'paid') void this.lifecycle.notify(order.id, 'paid');
@@ -548,31 +607,63 @@ export class CheckoutService {
       this.logger.error(`order ${order.orderNumber} paid after cancellation without stock — refund needed`);
       void this.alerts.raise('payment.needs_refund', `${order.orderNumber} iptal edildikten sonra ödendi ve stok kalmadı. Ödemeyi sağlayıcının panelinden iade edin.`, { key: order.orderNumber });
     }
-    if (outcome === 'duplicate') await this.refundDuplicate(payment, v.providerPaymentId);
+    if (outcome === 'duplicate') await this.refundDuplicate(payment, v.providerPaymentId, { retry: refundRetry });
     return outcome;
   }
 
-  /** BUS-02: a second successful charge for an order that is already paid goes straight back to the shopper. */
-  private async refundDuplicate(payment: PaymentWithOrder, providerPaymentId: string | undefined) {
-    let note: string;
+  /**
+   * BUS-02: a second successful charge for an order that is already paid goes straight back to the shopper.
+   * A refund that fails stays owed (`REFUND_PENDING`) and is tried again; staff hear about the first failure only.
+   */
+  private async refundDuplicate(payment: DuplicatePayment, providerPaymentId: string | undefined, opts: { retry?: boolean } = {}): Promise<boolean> {
+    const orderNumber = payment.order.orderNumber;
     try {
-      await this.refundPayment({ ...payment, providerPaymentId: providerPaymentId ?? null }, payment.order.ip ?? '127.0.0.1');
-      await this.prisma.payment.update({ where: { id: payment.id }, data: { status: PaymentStatus.REFUNDED } });
-      note = `İkinci ödeme (${providerPaymentId}) otomatik iade edildi.`;
-      void this.alerts.raise('payment.duplicate_refunded', `${payment.order.orderNumber}: ${note}`, { key: payment.order.orderNumber });
+      // A new attempt each hour: Stripe replays a stored answer (also a failed one) for a repeated key.
+      const attempt = opts.retry ? `r${Math.floor(Date.now() / 3600_000)}` : undefined;
+      await this.refundPayment({ ...payment, providerPaymentId: providerPaymentId ?? null }, payment.order.ip ?? '127.0.0.1', attempt);
     } catch (e) {
-      note = `⚠ İkinci ödeme alındı (${providerPaymentId}) ama otomatik iade edilemedi — ödeme panelinden iade edin.`;
-      this.logger.error(`duplicate charge on ${payment.order.orderNumber} not refunded: ${(e as Error).message}`);
-      void this.alerts.raise('payment.refund_failed', `${payment.order.orderNumber}: ${note}`, { key: payment.order.orderNumber });
+      this.logger.error(`duplicate charge on ${orderNumber} not refunded${opts.retry ? ' (retry)' : ''}: ${(e as Error).message}`);
+      // Touched, so the job waits its interval before the next try.
+      await this.prisma.payment.updateMany({ where: { id: payment.id, status: PaymentStatus.SUCCEEDED }, data: { updatedAt: new Date() } });
+      if (opts.retry) return false;
+      const note = `⚠ İkinci ödeme alındı (${providerPaymentId}) ama otomatik iade edilemedi. İade yeniden denenecek; ${REFUND_RETRY_DAYS} gün içinde olmazsa ödeme panelinden iade edin.`;
+      void this.alerts.raise('payment.refund_failed', `${orderNumber}: ${note}`, { key: orderNumber });
+      await this.addAdminNote(payment.orderId, note);
+      return false;
     }
+    const recorded = await this.prisma.payment.updateMany({ where: { id: payment.id, status: PaymentStatus.SUCCEEDED }, data: { status: PaymentStatus.REFUNDED, failureReason: null } });
+    if (recorded.count === 0) return true; // a parallel run recorded it
+    const note = `İkinci ödeme (${providerPaymentId}) otomatik iade edildi.`;
+    void this.alerts.raise('payment.duplicate_refunded', `${orderNumber}: ${note}`, { key: orderNumber });
     await this.addAdminNote(payment.orderId, note);
+    return true;
   }
 
-  /** Gives a card payment back on the provider. iyzico can only cancel on the same day (afterwards from its panel). */
-  async refundPayment(p: Pick<Payment, 'id' | 'provider' | 'providerPaymentId'>, ip: string) {
+  /** Called by the orders job: refunds still owed for duplicate charges, one try per `REFUND_RETRY_MS` each. */
+  async retryPendingRefunds() {
+    const owed = await this.prisma.payment.findMany({
+      where: {
+        status: PaymentStatus.SUCCEEDED,
+        failureReason: { startsWith: REFUND_PENDING },
+        updatedAt: { lt: new Date(Date.now() - REFUND_RETRY_MS) },
+        createdAt: { gt: new Date(Date.now() - REFUND_RETRY_DAYS * 86400_000) },
+      },
+      include: { order: { select: { orderNumber: true, ip: true } } },
+      take: 20,
+    });
+    let refunded = 0;
+    for (const p of owed) if (await this.refundDuplicate(p, p.providerPaymentId ?? undefined, { retry: true })) refunded++;
+    return { owed: owed.length, refunded };
+  }
+
+  /**
+   * Gives a card payment back on the provider. iyzico can only cancel on the same day (afterwards from its panel).
+   * `attempt` makes a retry a new request for Stripe; a payment refunded already counts as done there.
+   */
+  async refundPayment(p: Pick<Payment, 'id' | 'provider' | 'providerPaymentId'>, ip: string, attempt?: string) {
     if (!p.providerPaymentId) throw new BadRequestException('Ödemenin sağlayıcı kimliği yok, panelden iade edin');
     if (p.provider === PaymentProvider.STRIPE) {
-      await this.stripe.refund(p.providerPaymentId, `refund-${p.id}`);
+      await this.stripe.refund(p.providerPaymentId, `refund-${p.id}${attempt ? `-${attempt}` : ''}`);
       return;
     }
     if (p.provider === PaymentProvider.IYZICO) {
@@ -610,7 +701,7 @@ export class CheckoutService {
   }
 
   private stripeVerdictFor(session: Stripe.Checkout.Session, payment: PaymentWithOrder) {
-    return stripeVerdict(session, this.expected(payment));
+    return stripeVerdict(session, this.expected(payment), { requireLive: this.stripe.liveOnly });
   }
 
   private async addAdminNote(orderId: string, line: string) {
@@ -661,10 +752,10 @@ export class CheckoutService {
     const d = new Date();
     const ymd = `${String(d.getFullYear()).slice(2)}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
     for (let i = 0; i < 10; i++) {
-      const candidate = `MY-${ymd}-${randomInt(1000, 9999)}`;
+      const candidate = `MY-${ymd}-${orderSuffix()}`;
       if (!(await tx.order.count({ where: { orderNumber: candidate } }))) return candidate;
     }
-    return `MY-${ymd}-${Date.now().toString(36).toUpperCase()}`;
+    return `MY-${ymd}-${orderSuffix()}${orderSuffix()}`;
   }
 
   private summary(order: OrderWithItems) {

@@ -18,6 +18,7 @@ const EVENTS: Stripe.WebhookEndpointCreateParams.EnabledEvent[] = [
   'checkout.session.expired',
 ];
 export const STRIPE_KEY_PATTERN = /^(sk|rk)_(test|live)_[A-Za-z0-9]{10,}$/;
+const TEST_KEY = /^(sk|rk)_test_/;
 
 interface StoredKeys {
   secretKeyEnc: string;
@@ -74,7 +75,15 @@ export class StripeClient implements OnModuleInit {
   }
 
   get testMode() {
-    return /^(sk|rk)_test_/.test(this.active?.key ?? '');
+    return TEST_KEY.test(this.active?.key ?? '');
+  }
+
+  /**
+   * EXT-04: production takes real money only. A test key is refused there and a test-mode payment never counts
+   * as paid — otherwise anyone with Stripe's public test card could "buy" for free.
+   */
+  get liveOnly() {
+    return this.isProd;
   }
 
   /** For the admin: never the key itself. */
@@ -97,6 +106,9 @@ export class StripeClient implements OnModuleInit {
   async connect(secretKey: string, actorId: string | undefined) {
     const key = secretKey.trim();
     if (!STRIPE_KEY_PATTERN.test(key)) throw new BadRequestException('Bu bir Stripe gizli anahtarı değil (sk_live_… ya da rk_live_… ile başlar)');
+    if (this.liveOnly && TEST_KEY.test(key)) {
+      throw new BadRequestException('Canlı sitede test anahtarı kullanılamaz: test ödemesinde gerçek para alınmaz. Canlı anahtarı (sk_live_… ya da rk_live_…) girin');
+    }
     const client = this.make(key);
 
     const url = `${this.config.get('API_URL', { infer: true })}/${this.config.get('API_PREFIX', { infer: true })}/payments/stripe/webhook`;
@@ -123,6 +135,7 @@ export class StripeClient implements OnModuleInit {
       throw this.keyError(e);
     }
     if (publicUrl && !webhookSecret) throw new BadRequestException('Stripe webhook oluşturulamadı, tekrar deneyin');
+    if (!publicUrl && this.liveOnly) throw new BadRequestException('Stripe webhook kurulamıyor: sunucudaki API_URL herkese açık bir https adresi olmalı');
     if (!publicUrl) this.logger.warn(`API_URL is not public https (${url}): no webhook created, use \`stripe listen\` locally`);
 
     const value: StoredKeys = {
@@ -172,8 +185,21 @@ export class StripeClient implements OnModuleInit {
     );
   }
 
+  /**
+   * Full refund of a payment. "Already refunded" is success (an earlier attempt got through and only our record of
+   * it was lost); a refund Stripe reports as failed or cancelled is an error, so the caller keeps it open.
+   */
   refund(paymentIntentId: string, idempotencyKey: string) {
-    return this.call((s) => s.refunds.create({ payment_intent: paymentIntentId }, { idempotencyKey }));
+    return this.call(async (s) => {
+      let refund: Stripe.Refund;
+      try {
+        refund = await s.refunds.create({ payment_intent: paymentIntentId }, { idempotencyKey });
+      } catch (e) {
+        if (e instanceof Stripe.errors.StripeInvalidRequestError && e.code === 'charge_already_refunded') return;
+        throw e;
+      }
+      if (refund.status === 'failed' || refund.status === 'canceled') throw new BadRequestException(`Stripe iadesi tamamlanmadı (${refund.status})`);
+    });
   }
 
   /** Throws unless the body carries a valid Stripe signature from the last 5 minutes. */
@@ -219,6 +245,13 @@ export class StripeClient implements OnModuleInit {
     const envKey = this.config.get('STRIPE_SECRET_KEY', { infer: true });
     if (!next && envKey) {
       next = { client: this.make(envKey), key: envKey, webhookSecret: this.config.get('STRIPE_WEBHOOK_SECRET', { infer: true }), source: 'env', hint: hintOf(envKey), webhookId: null, savedAt: null };
+    }
+    // Fail closed: with a test key, or without the webhook secret, production has no card payments at all.
+    const refused = next && this.liveOnly ? (TEST_KEY.test(next.key) ? 'test anahtarı' : !next.webhookSecret ? 'webhook sırrı yok' : null) : null;
+    if (next && refused) {
+      this.logger.error(`Stripe ${next.source} key not used in production (${refused}); card payments are off`);
+      void this.alerts.raise('payment.provider_auth', `Kayıtlı Stripe anahtarı canlıda kullanılamıyor (${refused}); kartla ödeme kapalı. Canlı anahtarı Ayarlar → Kartla ödeme’den kaydedin.`);
+      next = null;
     }
     this.active = next;
     if (next && this.testMode) this.logger.warn('Stripe test mode: card payments move no real money');

@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { OrderStatus, PaymentProvider, PaymentStatus, Prisma, ReturnStatus } from '@prisma/client';
 import { AuthUser } from '../../common/decorators/current-user.decorator';
 import { paginate, PaginationQueryDto, skipTake } from '../../common/dto/pagination.dto';
@@ -7,17 +7,23 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { MailService } from '../notifications/mail.service';
 import { mailLocale, templates } from '../notifications/mail.templates';
 import { SettingsService } from '../settings/settings.service';
+import { UsageService } from '../usage/usage.service';
 import {
   AdminOrderQueryDto,
   AdminReturnQueryDto,
+  OrderLookupDto,
   ReturnRequestDto,
   ShipOrderDto,
   UpdateOrderStatusDto,
   UpdateReturnDto,
 } from './dto/orders.dto';
-import { CheckoutService, PAYMENT_REVIEW } from './checkout.service';
+import { CheckoutService, ownsOrder, PAYMENT_REVIEW } from './checkout.service';
+import { maskAddress } from './order-access';
 import { OrderLifecycleService, TRANSITIONS } from './order-lifecycle.service';
 import { canMoveReturn } from './return-status';
+
+/** Order number + e-mail lookups per address and per order number, per hour. */
+const LOOKUPS_PER_HOUR = 20;
 
 /** "12345678901" → "•••••••8901". */
 const lastFour = (v: unknown) => (typeof v === 'string' && v.length > 4 ? `${'•'.repeat(v.length - 4)}${v.slice(-4)}` : v);
@@ -68,6 +74,7 @@ export class OrdersService {
     private readonly settings: SettingsService,
     private readonly checkout: CheckoutService,
     private readonly mail: MailService,
+    private readonly usage: UsageService,
   ) {}
 
   // ─────────────────────────── customer ───────────────────────────
@@ -92,17 +99,39 @@ export class OrdersService {
     return this.withPaymentInfo(order);
   }
 
-  /** Guest order tracking: order number + the email used at checkout. */
-  async lookup(orderNumber: string, email: string) {
-    const order = await this.prisma.order.findFirst({ where: { orderNumber: orderNumber.trim().toUpperCase(), email }, select: customerOrderSelect });
-    if (!order) throw new NotFoundException('Sipariş bulunamadı — numara ve e-postayı kontrol edin');
-    return this.withPaymentInfo(order);
+  /**
+   * Order tracking outside the account pages. AZ-02 / API-02:
+   * - an order placed from an account opens for that account's session only;
+   * - a guest order opens in full with the link from its e-mails (signed, `ORDER_ACCESS_DAYS`);
+   * - order number + e-mail typed by hand show a guest order with the street address and phone masked.
+   * Whatever is wrong, the answer is the same "not found".
+   */
+  async lookup(dto: OrderLookupDto, user: AuthUser | undefined) {
+    const orderNumber = dto.orderNumber.trim().toUpperCase();
+    const notFound = () => new NotFoundException('Sipariş bulunamadı. Numarayı ve e-postayı kontrol edin; hesabınızla verdiyseniz giriş yapın.');
+    const byLink = this.lifecycle.validAccess(orderNumber, dto.token);
+    if (!byLink && !user && !dto.email) throw notFound();
+    if (!byLink && dto.email) {
+      // The pair is all that guards a guest order: guesses per address and per order number run out quickly.
+      const [a, b] = await Promise.all([
+        this.usage.take(`order-lookup:email:${dto.email}`, LOOKUPS_PER_HOUR, 3600_000),
+        this.usage.take(`order-lookup:order:${orderNumber}`, LOOKUPS_PER_HOUR, 3600_000),
+      ]);
+      if (!a || !b) throw new HttpException('Çok fazla deneme yapıldı; bir saat sonra tekrar deneyin', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    const order = await this.prisma.order.findUnique({ where: { orderNumber }, select: { ...customerOrderSelect, userId: true } });
+    if (!order) throw notFound();
+    const { userId, ...view } = order;
+    const owner = Boolean(userId && user?.id === userId);
+    if (owner || (!userId && byLink)) return this.withPaymentInfo(view);
+    if (userId || !dto.email || view.email !== dto.email) throw notFound();
+    return this.withPaymentInfo({ ...view, shippingAddress: maskAddress(view.shippingAddress), billingAddress: maskAddress(view.billingAddress), customerNote: null });
   }
 
   async requestReturn(orderNumber: string, user: AuthUser | undefined, dto: ReturnRequestDto) {
     const order = await this.prisma.order.findUnique({ where: { orderNumber }, include: { items: true, returnRequests: true } });
-    const owns = order && (user ? order.userId === user.id : dto.email && order.email === dto.email);
-    if (!order || !owns) throw new NotFoundException('Sipariş bulunamadı');
+    if (!order || !ownsOrder(order, user, dto.email)) throw new NotFoundException('Sipariş bulunamadı');
     if (order.status !== 'DELIVERED' && order.status !== 'SHIPPED') throw new BadRequestException('İade talebi yalnızca teslim edilen siparişler için açılabilir');
     const since = order.deliveredAt ?? order.shippedAt ?? order.createdAt;
     if (Date.now() - since.getTime() > RETURN_WINDOW_DAYS * 86400_000) throw new BadRequestException(`İade süresi (${RETURN_WINDOW_DAYS} gün) dolmuş`);

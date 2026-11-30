@@ -71,7 +71,12 @@ export class OrdersJobs {
         }
       }
       if (expired) this.logger.log(`expired ${expired} unpaid order(s)`);
-      return { checked: stale.length, expired, providerDown: down.size };
+      // BUS-02: refunds still owed for duplicate charges (the automatic refund failed) are tried again here.
+      const refunds = await this.checkout.retryPendingRefunds().catch((e: Error) => {
+        this.logger.warn(`could not retry pending refunds: ${e.message}`);
+        return { owed: 0, refunded: 0 };
+      });
+      return { checked: stale.length, expired, providerDown: down.size, refundsOwed: refunds.owed, refunded: refunds.refunded };
     } finally {
       this.running = false;
     }
