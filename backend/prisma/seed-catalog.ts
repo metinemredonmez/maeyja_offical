@@ -391,11 +391,12 @@ async function main() {
     const { count } = await prisma.productImage.deleteMany({ where: { productId: product.id, url: { contains: `/catalog/${p.replaces.slug}/` } } });
     if (count) console.log(`✓ ${p.name}: ${count} terrakota kaide fotoğrafı ürün sayfasından kaldırıldı`);
   }
-  // The bag on a model in the same grey studio (BOYY), right after Canan's shots. Added once per bag.
+  // The bag on a model in the same grey studio (BOYY), right after Canan's shots. Added once per bag
+  // (40-… is the first shot, 41-… a corrected one that replaced it: see the next step).
   for (const p of PRODUCTS) {
     const product = await prisma.product.findUnique({ where: { slug: p.slug }, include: { images: { orderBy: { sortOrder: 'asc' } } } });
-    if (!product || product.images.some((i) => i.url.includes(`/catalog/${p.slug}/40-`))) continue;
-    const files = (await readdir(join(ASSETS, p.slug))).filter((f) => /^40-.*\.webp$/.test(f)).sort();
+    if (!product || product.images.some((i) => new RegExp(`/catalog/${p.slug}/4\\d-`).test(i.url))) continue;
+    const files = (await readdir(join(ASSETS, p.slug))).filter((f) => /^4\d-.*\.webp$/.test(f)).sort();
     if (!files.length) continue;
     const color = colors[p.variants[0].color];
     const alt = `${p.name}, ${color.name}`;
@@ -411,6 +412,19 @@ async function main() {
       prisma.productImage.createMany({ data: added }),
     ]);
     console.log(`✓ ${alt}: mankenli fotoğraf eklendi`);
+  }
+  // Aralık 2026 (Emre): on the three strap bags the first on-model shot had the strap on both sides of her arm, with a
+  // buckle the bag doesn't have. The corrected shot (bag under the arm) takes its place: 40-…-on-model becomes
+  // 41-…-on-model in the same position, once.
+  for (const p of PRODUCTS) {
+    const product = await prisma.product.findUnique({ where: { slug: p.slug }, include: { images: true } });
+    for (const img of product?.images ?? []) {
+      const file = img.url.match(new RegExp(`/catalog/${p.slug}/40(-.+?-on-model)-\\d+\\.webp$`))?.[1];
+      if (!file || !(await access(join(ASSETS, p.slug, `41${file}.webp`)).then(() => true, () => false))) continue;
+      const fixed = await importImage(p.slug, `41${file}.webp`, img.alt ?? p.name);
+      await prisma.productImage.update({ where: { id: img.id }, data: { url: fixed.url, width: fixed.width, height: fixed.height } });
+      console.log(`✓ ${p.name}: mankenli fotoğraf düzeltilmişiyle değişti (40${file} → 41${file})`);
+    }
   }
   // Canan's shots with a little more life (contrast, colour, crispness; the ground stays #F2F2F2): 21-chili becomes
   // 11-chili in the same place, once.
